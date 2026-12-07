@@ -1,1 +1,134 @@
+# ── Cell 1: Config ──────────────────────────────────────────────
+import os, numpy as np, pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
 
+DATA_PATH = 'data/listings.csv'      # MLS extract
+PRED_PATH = 'predictions.csv'        # from 05_modeling (y_true, y_pred, + listing cols); optional
+OUT_CSV   = 'metrics_summary.csv'
+
+BAND_EDGES = [0, 500_000, 750_000, 1_000_000, np.inf]
+MIN_SEGMENT_N = 3
+pd.set_option('display.float_format', lambda v: f'{v:,.3f}')
+
+# ── Cell 2: Load & clean ────────────────────────────────────────
+raw = pd.read_csv(DATA_PATH)
+raw = raw.rename(columns={'riginalListPrice': 'OriginalListPrice'})   # broken first header
+df = raw.loc[:, ~raw.columns.str.endswith('.1')].copy()               # drop duplicated columns
+
+truncated = df['ListPrice'].isna() & df['PropertyType'].isna()        # partial last row
+print(f'rows read: {len(raw)}, truncated rows dropped: {truncated.sum()}')
+df = df[~truncated]
+print(df['MlsStatus'].value_counts().to_dict())
+print(df['PropertyType'].value_counts().to_dict())
+print('ClosePrice populated:', int(df['ClosePrice'].notna().sum()), 'rows')
+
+# ── Cell 3: Get predictions (real file, or demo fallback) ───────
+if os.path.exists(PRED_PATH):
+    ev = pd.read_csv(PRED_PATH)
+    MODE = 'real'
+else:
+    MODE = 'demo'
+    from sklearn.ensemble import RandomForestRegressor
+    from sklearn.model_selection import LeaveOneOut, cross_val_predict
+    from sklearn.pipeline import make_pipeline
+    from sklearn.impute import SimpleImputer
+
+    target = 'ClosePrice' if df['ClosePrice'].notna().sum() >= 20 else 'ListPrice'
+    sale_types = ['Residential', 'ResidentialIncome', 'ManufacturedInPark']
+    ev = df[df['PropertyType'].isin(sale_types) & df[target].notna()].copy()
+    feats = ['LivingArea', 'BedroomsTotal', 'BathroomsTotalInteger', 'YearBuilt',
+             'LotSizeSquareFeet', 'Latitude', 'Longitude', 'GarageSpaces', 'AssociationFee']
+    X, y = ev[feats].astype(float), np.log(ev[target].astype(float))
+    model = make_pipeline(SimpleImputer(strategy='median'),
+                          RandomForestRegressor(n_estimators=500, min_samples_leaf=2, random_state=42))
+    ev['y_true'] = ev[target].astype(float)
+    ev['y_pred'] = np.exp(cross_val_predict(model, X, y, cv=LeaveOneOut()))
+    print(f'DEMO mode: target={target}, n={len(ev)}, features={feats}')
+
+ev['PropertySubType'] = ev.get('PropertySubType', pd.Series('Unknown', index=ev.index)).fillna(ev.get('PropertyType'))
+ev = ev[(ev['y_true'] > 0) & ev['y_pred'].notna()].copy()
+ev['err'] = ev['y_pred'] - ev['y_true']
+ev['pe']  = ev['err'] / ev['y_true'] * 100     # signed % error (+ = over-predict)
+ev['ape'] = ev['pe'].abs()
+labels = [f'${a/1e3:,.0f}k–${b/1e3:,.0f}k' if np.isfinite(b) else f'${a/1e3:,.0f}k+'
+          for a, b in zip(BAND_EDGES[:-1], BAND_EDGES[1:])]
+ev['price_band'] = pd.cut(ev['y_true'], BAND_EDGES, labels=labels, right=False)
+
+# ── Cell 4: Metric functions ────────────────────────────────────
+def metrics(g: pd.DataFrame) -> pd.Series:
+    yt, yp, n = g['y_true'], g['y_pred'], len(g)
+    return pd.Series({
+        'n': n,
+        'R2':   r2_score(yt, yp) if n >= 3 and yt.nunique() > 1 else np.nan,
+        'MAE':  mean_absolute_error(yt, yp),
+        'RMSE': mean_squared_error(yt, yp) ** 0.5,
+        'MAPE_pct':  g['ape'].mean(),
+        'MdAPE_pct': g['ape'].median(),
+        'bias_median_pe_pct': g['pe'].median(),
+        'within_5pct':  (g['ape'] <= 5).mean() * 100,
+        'within_10pct': (g['ape'] <= 10).mean() * 100,
+        'within_20pct': (g['ape'] <= 20).mean() * 100,
+        'low_n_flag': n < MIN_SEGMENT_N,
+    })
+
+def by(col):
+    out = ev.groupby(col, observed=True).apply(metrics, include_groups=False).reset_index()
+    return out.rename(columns={col: 'segment'}).assign(segment_type=col)
+
+# ── Cell 5–6: Overall, by band, by sub-type ─────────────────────
+overall = metrics(ev).to_frame().T.assign(segment_type='overall', segment='all')
+band = by('price_band')
+sub  = by('PropertySubType')
+
+# ── Cell 7: Plots ───────────────────────────────────────────────
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.5))
+lim = [ev[['y_true', 'y_pred']].min().min() * 0.8, ev[['y_true', 'y_pred']].max().max() * 1.2]
+for b, g in ev.groupby('price_band', observed=True):
+    ax[0].scatter(g['y_true'], g['y_pred'], label=b, alpha=.8)
+ax[0].plot(lim, lim, 'k--', lw=1)
+ax[0].set(xscale='log', yscale='log', xlim=lim, ylim=lim,
+          xlabel='Actual ($)', ylabel='Predicted ($)', title='Predicted vs actual (log scale)')
+ax[0].legend(fontsize=8)
+
+groups = [g['ape'].values for _, g in ev.groupby('price_band', observed=True)]
+ax[1].boxplot(groups, tick_labels=[str(b) for b in ev['price_band'].cat.categories
+                                   if (ev['price_band'] == b).any()])
+ax[1].axhline(10, color='grey', ls=':', lw=1)
+ax[1].set(ylabel='Absolute % error', title='APE by price band (dotted = 10%)')
+plt.setp(ax[1].get_xticklabels(), rotation=20)
+plt.tight_layout(); plt.show()
+
+# ── Cell 8: Write metrics_summary.csv ───────────────────────────
+cols = ['segment_type', 'segment', 'n', 'R2', 'MAE', 'RMSE', 'MAPE_pct', 'MdAPE_pct',
+        'bias_median_pe_pct', 'within_5pct', 'within_10pct', 'within_20pct', 'low_n_flag']
+summary = pd.concat([overall, band, sub], ignore_index=True)[cols]
+summary['segment'] = summary['segment'].astype(str)
+summary.insert(0, 'eval_mode', MODE)
+summary.round(4).to_csv(OUT_CSV, index=False)
+
+# ── Cell 9: Auto-generated insights ─────────────────────────────
+o = overall.iloc[0]
+ok = band[~band['low_n_flag'].astype(bool)]
+best, worst = ok.loc[ok['MdAPE_pct'].idxmin()], ok.loc[ok['MdAPE_pct'].idxmax()]
+gap = o['MAPE_pct'] - o['MdAPE_pct']
+top_miss = ev.loc[ev['ape'].idxmax()]
+
+lines = [
+    f"Overall: R² = {o['R2']:.2f}, but the typical home is off by {o['MdAPE_pct']:.1f}% (MdAPE); "
+    f"only {o['within_10pct']:.0f}% of estimates land within ±10%.",
+    f"MAPE ({o['MAPE_pct']:.1f}%) sits {gap:.1f} pts above MdAPE → errors are "
+    + ('right-skewed: a few large misses drive the mean.' if gap > 3 else 'fairly evenly spread.'),
+    f"Best band: {best['segment']} (MdAPE {best['MdAPE_pct']:.1f}%, n={int(best['n'])}). "
+    f"Worst band: {worst['segment']} (MdAPE {worst['MdAPE_pct']:.1f}%, n={int(worst['n'])}).",
+]
+for _, r in ok.iterrows():
+    if abs(r['bias_median_pe_pct']) >= 5:
+        lines.append(f"{r['segment']}: systematic {'over' if r['bias_median_pe_pct'] > 0 else 'under'}-pricing "
+                     f"(median signed error {r['bias_median_pe_pct']:+.1f}%).")
+lines.append(f"Largest single miss: {top_miss.get('UnparsedAddress', top_miss.name)} "
+             f"actual ${top_miss['y_true']:,.0f} vs predicted ${top_miss['y_pred']:,.0f} ({top_miss['pe']:+.0f}%).")
+if MODE == 'demo':
+    lines.append(f"CAVEAT: demo run on {len(ev)} active listings with ListPrice as the target; "
+                 "point PRED_PATH at step-05 output for real results.")
+print('\n'.join('• ' + l for l in lines))

@@ -117,3 +117,25 @@ scikit-learn
 joblib
 Add any additional packages required by the training notebook or script
 to requirements.txt.
+
+## Full analysis notebook (Weeks 5–8)
+`Housing_Price_Models.ipynb` reruns the analysis on a much larger dataset: 19,471 closed residential
+sales from the CRMLS monthly extracts (Jan and Jul–Dec 2024), predicting `ClosePrice`. It covers
+data cleaning, exploratory graphs, the Week 6 engineered features, five models compared with and
+without those features, and the Week 8 error analysis by price band (saved to `metrics_summary.csv`).
+
+| Model | Test R² (original features) | Test R² (+ engineered features) | MAE (updated) |
+|---|---|---|---|
+| Baseline (mean) | 0.00 | 0.00 | $578k |
+| Linear Regression | 0.60 | 0.67 | $308k |
+| Decision Tree | 0.65 | 0.67 | $290k |
+| Random Forest | 0.78 | 0.78 | $224k |
+| Gradient Boosting | 0.80 | 0.81 | $209k |
+
+To run it, put the `CRMLSListing*.csv` files in a `data/` folder (not committed, since the raw data
+contains agent contact details), then:
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\jupyter notebook Housing_Price_Models.ipynb
+```
